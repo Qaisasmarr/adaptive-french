@@ -297,10 +297,4 @@ answer sets an interval of 10 minutes; its timestamp plus 10 minutes becomes
 the next due date. Explain why `select_due()` excludes that word before that
 time. Once that is clear, the next useful addition is SQLite storage.
 
-## Version control
 
-The ZIP includes source and tests, not a Git repository. When adding this code
-to your existing repository, inspect the changes before committing. The supplied
-`.gitignore` excludes future personal review logs and exports, but it cannot
-untrack files that you already committed. Do not commit your actual learning
-history unless you intentionally want it in that repository.
