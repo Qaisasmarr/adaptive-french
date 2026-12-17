@@ -1,13 +1,3 @@
-"""Command-line entry point: quiz, schedule, stats, and train.
-
-This module connects the pieces and handles user interaction. Storage,
-scheduling, summaries, and model fitting live separately so they can be used
-and tested without an interactive quiz.
-
-Entry-point workflow: parse command options, load vocabulary and attempts,
-build review eligibility, then dispatch to practice, reporting, or training.
-Every answered prompt is saved before the session summary is printed.
-"""
 import argparse
 import csv
 import math
@@ -42,11 +32,7 @@ def positive_float(value: str) -> float:
 
 
 def run_quiz(items, review_path: Path, strategy: str) -> None:
-    """Ask a preselected queue and save only submitted answers as attempts.
-
-    Keeping selection outside this loop lets all strategies share the same
-    timing, grading, and logging behavior.
-    """
+    """Ask a preselected queue and save only submitted answers as attempts."""
     print(f"\nAdaptive French | {strategy} practice | {len(items)} words")
     print("Type :q to finish or :skip to skip. Each answered word is saved immediately.")
     results = []
@@ -84,11 +70,9 @@ def run_quiz(items, review_path: Path, strategy: str) -> None:
         print("No answers recorded.")
 
 
-def show_stats(schedule, reviews) -> list:
+def show_stats(schedule, current) -> list:
     """Display progress for current vocabulary and return rows for export."""
-    rows = summarize(schedule, reviews)
-    known_ids = {item.word.id for item in schedule}
-    current = [review for review in reviews if review.word_id in known_ids]
+    rows = summarize(schedule, current)
     answered = [row for row in rows if row["attempts"]]
     print(f"\nVocabulary: {len(rows)} words | Practiced: {len(answered)} | Attempts: {len(current)}")
     if current:
@@ -102,6 +86,26 @@ def show_stats(schedule, reviews) -> list:
     else:
         print("No history yet. Start with: python3 quiz.py quiz")
     return rows
+
+
+def show_schedule(schedule, now, recall):
+    print("\nReview schedule (UTC; NEW means ready to learn):")
+    for item in sorted(schedule, key=lambda item: (item.attempts == 0, item.due_at)):
+        state = "NEW" if item.attempts == 0 else "DUE" if item.due_at <= now else "LATER"
+        date = "now" if item.attempts == 0 else item.due_at.isoformat(timespec="minutes")
+        estimate = recall.get(item.word.id)
+        prediction = f" | estimated recall {estimate:.1%}" if estimate is not None else ""
+        print(f"  {state:5} {item.word.french:16} {date} | {item.reason}{prediction}")
+
+
+def show_evaluation(model, path):
+    evaluation = model["evaluation"]
+    print(f"\nChronological evaluation: {evaluation['training_samples']} train / {evaluation['test_samples']} test")
+    for name in ("constant_baseline", "logistic_regression"):
+        values = evaluation[name]
+        print(f"  {name}: Brier {values['brier_score']:.4f} | log loss {values['log_loss']:.4f}")
+    print("Lower scores are better.")
+    print(f"Saved model: {path}")
 
 
 def main(argv=None) -> int:
@@ -119,6 +123,10 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.export and args.command != "stats":
         parser.error("--export is only available for stats")
+    if args.command != "quiz" and args.strategy != "adaptive":
+        parser.error("--strategy is only available for quizzes")
+    if args.command == "stats" and args.model:
+        parser.error("--model is available for train, schedule and predictive quizzes")
     if args.strategy == "predictive" and not args.model:
         parser.error("predictive practice requires --model pointing to a trained JSON file")
     if args.command == "train" and not args.model:
@@ -131,55 +139,39 @@ def main(argv=None) -> int:
         # Stats are derived data. Never overwrite the learner's source history.
         if args.export.resolve() in (words_path.resolve(), reviews_path.resolve()) or args.export.exists():
             parser.error("export path must be a new file, separate from words.csv and reviews.csv")
+    if args.command == "quiz" and args.model and args.strategy != "predictive":
+        parser.error("use --strategy predictive to practice with a model")
     try:
         words = load_words(words_path)
         reviews = load_reviews(reviews_path)
         known_ids = {word.id for word in words}
         orphans = sum(review.word_id not in known_ids for review in reviews)
         if orphans:
-            print(f"Note: {orphans} reviews reference absent word IDs; they are preserved but excluded from stats.")
+            print(f"Note: {orphans} reviews reference absent word IDs; skipping them.")
         now = datetime.now(timezone.utc)
         if any(review.timestamp > now for review in reviews):
-            print("Note: some reviews are dated in the future. Check your timestamps or timezone.")
-        schedule = build_schedule(words, reviews, now, args.fast_seconds)
-        recall = {}
-        if args.command != "train" and args.model:
-            recall = probabilities(schedule, reviews, now, load_model(args.model))
+            print("Skipping future reviews. Check your timestamps or timezone.")
+        reviews = [r for r in reviews if r.word_id in known_ids and r.timestamp <= now]
         if args.command == "train":
-            current = [r for r in reviews if r.word_id in known_ids and r.timestamp <= now]
-            model = train(current, args.model)
-            evaluation = model["evaluation"]
-            print(f"\nChronological evaluation: {evaluation['training_samples']} train / {evaluation['test_samples']} test")
-            for name in ("constant_baseline", "logistic_regression"):
-                values = evaluation[name]
-                print(f"  {name}: Brier {values['brier_score']:.4f} | log loss {values['log_loss']:.4f}")
-            print("Lower Brier score and log loss are better. This does not demonstrate improved retention.")
-            print(f"Saved all-data refit for future predictions: {args.model}")
-        elif args.command == "stats":
+            show_evaluation(train(reviews, args.model), args.model)
+            return 0
+
+        schedule = build_schedule(words, reviews, now, args.fast_seconds)
+        recall = None
+        if args.model:
+            recall = probabilities(schedule, reviews, now, load_model(args.model))
+        if args.command == "stats":
             rows = show_stats(schedule, reviews)
             if args.export:
                 export_stats(args.export, rows)
                 print(f"Exported: {args.export}")
         elif args.command == "schedule":
-            print("\nReview schedule (UTC; NEW means ready to learn):")
-            for item in sorted(schedule, key=lambda item: (item.attempts == 0, item.due_at, item.word.id)):
-                state = "NEW" if item.attempts == 0 else "DUE" if item.due_at <= now else "LATER"
-                date = "now" if item.attempts == 0 else item.due_at.isoformat(timespec="minutes")
-                estimate = recall.get(item.word.id)
-                prediction = f" | estimated recall {estimate:.1%}" if estimate is not None else ""
-                print(f"  {state:5} {item.word.french:16} {date} | {item.reason}{prediction}")
+            show_schedule(schedule, now, recall or {})
         else:
             if args.strategy == "random":
                 items = random.Random(args.seed).sample(schedule, min(args.limit, len(schedule)))
             else:
-                items = select_due(schedule, now, len(schedule))
-                if args.strategy == "predictive":
-                    # The model changes priority among due words. Rule-based
-                    # dates still decide eligibility; unseen words come last.
-                    items.sort(key=lambda item: (recall.get(item.word.id) is None,
-                                                recall.get(item.word.id) if recall.get(item.word.id) is not None else 1,
-                                                item.due_at, item.word.id))
-                items = items[:args.limit]
+                items = select_due(schedule, now, args.limit, recall)
             if not items:
                 if schedule:
                     next_due = min(item.due_at for item in schedule)
@@ -188,7 +180,7 @@ def main(argv=None) -> int:
                     print("No vocabulary found. Add rows to words.csv.")
             else:
                 run_quiz(items, reviews_path, args.strategy)
-    except (DataError, OSError, csv.Error) as error:
+    except (DataError, OSError, csv.Error, UnicodeError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
     return 0

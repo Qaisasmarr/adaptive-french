@@ -1,12 +1,3 @@
-"""Make recorded practice inspectable through per-word summaries and exports.
-
-These statistics describe past attempts. They do not establish how well a
-word will be remembered later or whether a scheduling policy is effective.
-
-Public API: summarize returns one statistics row per vocabulary item;
-export_stats writes those rows as CSV. Correctness is stored as 0 or 1, so
-summing results counts correct answers and averaging times reports seconds.
-"""
 import csv
 from collections import defaultdict
 from pathlib import Path
@@ -17,11 +8,7 @@ from models import Review, Schedule
 
 
 def summarize(schedule: Sequence[Schedule], reviews: Sequence[Review]) -> List[dict]:
-    """Join current vocabulary to history, keeping unseen scores missing.
-
-    A missing accuracy means 'not attempted', which differs from getting every
-    answer wrong. Iterating the schedule also excludes removed vocabulary.
-    """
+    """Join current vocabulary to history, keeping unseen scores missing."""
     by_word = defaultdict(list)
     for review in reviews:
         by_word[review.word_id].append(review)
@@ -45,15 +32,11 @@ def summarize(schedule: Sequence[Schedule], reviews: Sequence[Review]) -> List[d
 
 
 def export_stats(path: Path, rows: Sequence[dict]) -> None:
-    """Write a spreadsheet-friendly snapshot; the CLI checks the output path.
-
-    This helper itself opens in write mode, so direct callers must also guard
-    against overwriting an existing file.
-    """
+    """Create a new CSV without replacing an existing export."""
     fields = ["word_id", "french", "attempts", "correct", "accuracy_pct",
               "avg_response_seconds", "last_review_utc", "next_review_utc", "interval_minutes"]
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="") as file:
+    with path.open("x", encoding="utf-8", newline="") as file:
         writer = csv.DictWriter(file, fieldnames=fields)
         writer.writeheader()
         writer.writerows(rows)

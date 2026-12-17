@@ -1,12 +1,3 @@
-"""Turn review history into an explainable rule-based practice schedule.
-
-These rules work before there is enough history to train a recall model.
-Keeping this module free of file I/O makes individual decisions easy to test.
-
-Public API: next_interval computes delays in minutes; build_schedule replays
-each word's history; select_due prioritizes overdue practiced words before
-unseen words. Review dates are derived each time the application starts.
-"""
 from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import List, Sequence
@@ -18,12 +9,7 @@ MAX_INTERVAL = 30 * DAY
 
 
 def next_interval(previous: float, review: Review, fast_seconds: float) -> float:
-    """Return minutes until the next review, given the previous interval.
-
-    Mistakes trigger a short retry delay. Correct answers extend the interval,
-    with slower answers growing it more cautiously. These are tunable rules,
-    not learned estimates of memory strength.
-    """
+    """Return minutes until the next review, given the previous interval."""
     if review.result == 0:
         return 10.0
     if review.response_time > fast_seconds:
@@ -38,11 +24,7 @@ def next_interval(previous: float, review: Review, fast_seconds: float) -> float
 
 def build_schedule(words: Sequence[Word], reviews: Sequence[Review],
                    now: datetime, fast_seconds: float = 5.0) -> List[Schedule]:
-    """Replay each word's history instead of maintaining a second state file.
-
-    The review log stays the source of truth. Replaying also means changing
-    fast_seconds applies the new threshold to past answers, not just new ones.
-    """
+    """Replay each word's history instead of maintaining a second state file."""
     by_word = defaultdict(list)
     for review in sorted(reviews, key=lambda item: item.timestamp):
         by_word[review.word_id].append(review)
@@ -67,10 +49,12 @@ def build_schedule(words: Sequence[Word], reviews: Sequence[Review],
     return schedule
 
 
-def select_due(schedule: Sequence[Schedule], now: datetime, limit: int) -> List[Schedule]:
-    """Choose a bounded session, prioritizing existing review obligations."""
-    # Overdue known words first, oldest due date first; new words afterwards.
-    # Future reviews are deliberately excluded. Each word occurs once/session.
-    due = [item for item in schedule if item.attempts == 0 or item.due_at <= now]
-    due.sort(key=lambda item: (item.attempts == 0, item.due_at, item.word.id))
-    return due[:limit]
+def select_due(schedule: Sequence[Schedule], now: datetime, limit: int, recall=None) -> List[Schedule]:
+    """Review overdue words first, then introduce new words in CSV order."""
+    due = [item for item in schedule if item.attempts and item.due_at <= now]
+    due.sort(key=lambda item: item.due_at)
+    if recall is not None:
+        # Python's stable sort keeps the oldest due date first on a tie.
+        due.sort(key=lambda item: recall[item.word.id])
+    new = [item for item in schedule if not item.attempts]
+    return (due + new)[:limit]

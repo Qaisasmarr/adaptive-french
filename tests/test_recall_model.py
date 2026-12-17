@@ -1,8 +1,3 @@
-"""Checks for prior-only features, chronological evaluation, and model persistence.
-
-Synthetic fixtures verify code behavior; they do not measure real retention or
-establish that prediction improves vocabulary learning.
-"""
 import math
 import subprocess
 import sys
@@ -11,19 +6,16 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from models import Review, Word
+from models import Review
 from recall_model import build_dataset, features, fit, load_model, metrics, predict, train
-from scheduler import build_schedule
-from storage import DataError
-from storage import append_review
+from storage import DataError, append_review
 
 ROOT = Path(__file__).resolve().parents[1]
 
-NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
+NOW = datetime(2020, 1, 1, tzinfo=timezone.utc)
 
 
 def synthetic_history():
-    # Mechanically generated fixtures ONLY, never evidence about real learners.
     return [Review("1", NOW + timedelta(days=i), int(i % 3 != 0), float(i % 7 + 1)) for i in range(61)]
 
 

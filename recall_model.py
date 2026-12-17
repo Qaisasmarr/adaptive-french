@@ -1,18 +1,9 @@
-"""Small logistic regression with chronological evaluation and no dependencies.
-
-Features for an attempt are computed BEFORE that attempt enters history.
-Prediction accuracy is distinct from the causal effect of a review policy.
-
-Public API: train evaluates an early-period fit on later attempts, then saves
-an all-data refit. probabilities estimates current recall for practiced words.
-Predictions rank eligible words; the rule-based scheduler still sets due dates.
-"""
 import json
 import math
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from statistics import mean
+from statistics import mean, pstdev
 
 from storage import DataError
 
@@ -22,12 +13,7 @@ MIN_SAMPLES = 40
 
 
 def features(history, at):
-    """Describe a word using prior reviews in chronological order.
-
-    Log transforms compress large counts and delays; smoothing avoids treating
-    one success as certain recall. Clipping response time limits the influence
-    of long interruptions. No history means no supported prediction yet.
-    """
+    """Describe a word using prior reviews in chronological order."""
     if not history:
         return None
     last = history[-1]
@@ -61,35 +47,41 @@ def sigmoid(value):
 
 
 def fit(samples, iterations=800, learning_rate=0.1, regularization=0.01):
-    """Fit logistic regression using batch gradient descent.
-
-    Learn scaling only from the supplied samples to keep evaluation data out
-    of training. A constant feature gets scale 1 to avoid division by zero.
-    L2 regularization discourages large weights; the intercept is exempt.
-    """
+    """Fit logistic regression using batch gradient descent."""
     count = len(samples)
-    width = len(FEATURE_NAMES)
-    means = [mean(row[1][i] for row in samples) for i in range(width)]
-    scales = [math.sqrt(mean((row[1][i] - means[i]) ** 2 for row in samples)) or 1.0
-              for i in range(width)]
-    inputs = [[1.0] + [(row[1][i] - means[i]) / scales[i] for i in range(width)] for row in samples]
-    weights = [0.0] * (width + 1)
+    columns = list(zip(*(values for _, values, _ in samples)))
+    means = [mean(column) for column in columns]
+    scales = [pstdev(column) or 1.0 for column in columns]
+    inputs = [standardize(values, means, scales) for _, values, _ in samples]
+    weights = [0.0] * (len(columns) + 1)
+
     for _ in range(iterations):
         gradient = [0.0] * len(weights)
-        for values, sample in zip(inputs, samples):
-            error = sigmoid(sum(w*x for w, x in zip(weights, values))) - sample[2]
+        for values, (_, _, label) in zip(inputs, samples):
+            error = probability(weights, values) - label
             for i, value in enumerate(values):
                 gradient[i] += error * value
-        weights = [weight - learning_rate * (gradient[i]/count + (regularization*weight if i else 0))
-                   for i, weight in enumerate(weights)]
+
+        for i, weight in enumerate(weights):
+            # The intercept is the only weight without an L2 penalty.
+            penalty = 0 if i == 0 else regularization * weight
+            weights[i] -= learning_rate * (gradient[i] / count + penalty)
+
     return {"feature_names": FEATURE_NAMES, "means": means, "scales": scales, "weights": weights}
 
 
+def standardize(values, means, scales):
+    scaled = [(x - center) / scale for x, center, scale in zip(values, means, scales)]
+    return [1.0] + scaled  # First input is for the intercept.
+
+
+def probability(weights, inputs):
+    return sigmoid(sum(w * x for w, x in zip(weights, inputs)))
+
+
 def predict(model, values):
-    """Apply the saved training scales and weights to one feature vector."""
-    scaled = [1.0] + [(value-center)/scale for value, center, scale
-                     in zip(values, model["means"], model["scales"])]
-    return sigmoid(sum(weight*value for weight, value in zip(model["weights"], scaled)))
+    inputs = standardize(values, model["means"], model["scales"])
+    return probability(model["weights"], inputs)
 
 
 def metrics(labels, probabilities):
@@ -103,16 +95,11 @@ def metrics(labels, probabilities):
 
 
 def train(reviews, output: Path):
-    """Evaluate on later attempts, then save an all-data fit for future use.
-
-    A chronological holdout mirrors predicting future practice from the past.
-    Comparing with constant training accuracy checks whether learning feature
-    weights adds value over always predicting the same probability.
-    """
+    """Evaluate on later attempts, then save an all-data fit for future use."""
     samples = build_dataset(reviews)
     if len(samples) < MIN_SAMPLES:
         raise DataError(f"Need at least {MIN_SAMPLES} repeated-word attempts; found {len(samples)}. "
-                        "Keep practicing over multiple days. This minimum is a software guard, not a guarantee of validity.")
+                        "Keep practicing and try again later.")
     boundary = int(len(samples)*0.8)
     # Keep identical timestamps on the same side of the split.
     while boundary > 0 and samples[boundary-1][0] == samples[boundary][0]:
@@ -157,13 +144,16 @@ def load_model(path: Path):
             raise ValueError("unsupported model type/version")
         if model["feature_names"] != FEATURE_NAMES:
             raise ValueError("incompatible features")
-        for name, length in (("weights", 6), ("means", 5), ("scales", 5)):
+        width = len(FEATURE_NAMES)
+        for name, length in (("weights", width + 1), ("means", width), ("scales", width)):
             values = model[name]
-            if len(values) != length or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in values):
+            if not isinstance(values, list) or len(values) != length:
+                raise ValueError(f"invalid {name} length")
+            if not all(type(v) in (int, float) and math.isfinite(v) for v in values):
                 raise ValueError(f"invalid {name}")
         if any(scale <= 0 for scale in model["scales"]):
             raise ValueError("scales must be positive")
-    except (KeyError, TypeError, ValueError, AttributeError) as error:
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
         raise DataError(f"{path}: invalid model: {error}") from error
     return model
 
