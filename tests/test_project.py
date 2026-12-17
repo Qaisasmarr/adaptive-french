@@ -1,8 +1,3 @@
-"""Checks for quiz sessions, CSV compatibility, analytics, and review scheduling.
-
-Fixtures use temporary directories so running tests does not edit real history.
-Run the suite from the project root with unittest discover -s tests.
-"""
 import csv
 import io
 import subprocess
@@ -16,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from analytics import summarize
+from analytics import export_stats, summarize
 from models import Review, Word
 from quiz import main
 from scheduler import DAY, MAX_INTERVAL, build_schedule, select_due
@@ -27,6 +22,19 @@ WORD = Word("1", "maison", "house|home")
 
 
 class SchedulerTests(unittest.TestCase):
+    def test_new_words_keep_csv_order(self):
+        words = [WORD, Word("2", "chien", "dog"), Word("10", "ami", "friend")]
+        queue = select_due(build_schedule(words, [], NOW), NOW, 2)
+        self.assertEqual([item.word.id for item in queue], ["1", "2"])
+
+    def test_predictive_priority_applies_before_limit_and_only_to_due_words(self):
+        words = [WORD, Word("2", "chien", "dog"), Word("3", "chat", "cat"), Word("4", "eau", "water")]
+        reviews = [Review("1", NOW - timedelta(days=3), 1, 2),
+                   Review("2", NOW - timedelta(days=2), 1, 2), Review("3", NOW, 1, 2)]
+        recall = {"1": 0.9, "2": 0.3, "3": 0.1, "4": None}
+        queue = select_due(build_schedule(words, reviews, NOW), NOW, 1, recall)
+        self.assertEqual(queue[0].word.id, "2")
+
     def test_new_words_ready_without_made_up_history(self):
         schedule = build_schedule([WORD], [], NOW)
         self.assertEqual(select_due(schedule, NOW, 10), schedule)
@@ -67,6 +75,21 @@ class SchedulerTests(unittest.TestCase):
 
 
 class StorageAndAnalyticsTests(unittest.TestCase):
+    def test_export_preserves_existing_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "stats.csv"
+            path.write_text("previous stats")
+            with self.assertRaises(FileExistsError):
+                export_stats(path, [])
+            self.assertEqual(path.read_text(), "previous stats")
+
+    def test_unquoted_comma_cannot_silently_drop_an_answer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "words.csv"
+            path.write_text("id,french,english\n1,maison,house,home\n")
+            with self.assertRaises(DataError):
+                load_words(path)
+
     def test_answer_normalization_and_explicit_alternatives(self):
         self.assertTrue(is_correct("  HOME  ", WORD.english))
         self.assertTrue(is_correct("thank   you", "Thank You|thanks"))
@@ -123,6 +146,19 @@ class StorageAndAnalyticsTests(unittest.TestCase):
 
 
 class CommandTests(unittest.TestCase):
+    def test_future_answers_do_not_change_stats_or_schedule(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            (data / "words.csv").write_text("id,french,english\n1,maison,house\n")
+            tomorrow = datetime.now(timezone.utc) + timedelta(days=1)
+            append_review(data / "reviews.csv", Review("1", tomorrow, 1, 2))
+            for command, expected in [("stats", "Attempts: 0"), ("schedule", "NEW")]:
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(main([command, "--data-dir", directory]), 0)
+                self.assertIn(expected, output.getvalue())
+            self.assertEqual(len(load_reviews(data / "reviews.csv")), 1)
+
     def test_quiz_logs_only_answers_and_stats_export_works_outside_project(self):
         with tempfile.TemporaryDirectory() as directory:
             data = Path(directory)

@@ -1,13 +1,3 @@
-"""Keep vocabulary and raw attempts in local, inspectable CSV files.
-
-Support the original headerless log so existing history remains usable.
-Reject malformed records explicitly: silently dropping attempts would change
-both the schedule and the statistics without the learner knowing.
-
-Public API: load_words and load_reviews validate source records; is_correct
-matches explicitly accepted translations; append_review saves one attempt.
-Stable word IDs connect the vocabulary CSV to the append-only review history.
-"""
 import csv
 import math
 from datetime import datetime, timezone
@@ -25,24 +15,25 @@ class DataError(ValueError):
 
 def normalize(text: str) -> str:
     """Ignore case and spacing so formatting alone does not cost an answer."""
-    return " ".join(text.strip().casefold().split())
+    return " ".join(text.casefold().split())
 
 
 def is_correct(answer: str, expected: str) -> bool:
     """Match only listed alternatives, keeping grading predictable."""
-    # An explicit | separates accepted answers, e.g. "car|automobile".
     return normalize(answer) in {normalize(item) for item in expected.split("|")}
 
 
 def load_words(path: Path) -> List[Word]:
     """Validate vocabulary IDs and answers before a quiz can record history."""
     with path.open(encoding="utf-8-sig", newline="") as file:
-        reader = csv.DictReader(file)
+        reader = csv.DictReader(file, strict=True)
         if not {"id", "french", "english"}.issubset(reader.fieldnames or []):
             raise DataError(f"{path}: expected headers id,french,english")
         words = []
         seen = set()
         for row in reader:
+            if None in row:
+                raise DataError(f"{path}: extra field at line {reader.line_num}. Use | between translations.")
             values = [row.get(key) for key in ("id", "french", "english")]
             if not all(value and value.strip() for value in values):
                 raise DataError(f"{path}: incomplete word at line {reader.line_num}")
@@ -69,7 +60,7 @@ def load_reviews(path: Path) -> List[Review]:
         return []
     reviews = []
     with path.open(encoding="utf-8-sig", newline="") as file:
-        reader = csv.reader(file)
+        reader = csv.reader(file, strict=True)
         first_record = True
         for row in reader:
             if not row or all(not item.strip() for item in row):
@@ -95,11 +86,7 @@ def load_reviews(path: Path) -> List[Review]:
 
 
 def append_review(path: Path, review: Review) -> None:
-    """Append one answer without rewriting earlier attempts or their header.
-
-    The quiz calls this after each answer so ending a session early does not
-    discard answers already saved. This assumes one running writer.
-    """
+    """Append one answer without rewriting earlier attempts or their header."""
     path.parent.mkdir(parents=True, exist_ok=True)
     needs_header = not path.exists() or path.stat().st_size == 0
     # A valid hand-edited CSV need not end with a newline. Do not glue rows.
